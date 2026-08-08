@@ -3393,8 +3393,8 @@ __metadata:
   linkType: hard
 
 "laravel-vite-plugin@npm:^2.0.0":
-  version: 2.0.0
-  resolution: "laravel-vite-plugin@npm:2.0.0"
+  version: 2.1.0
+  resolution: "laravel-vite-plugin@npm:2.1.0"
   dependencies:
     picocolors: "npm:^1.0.0"
     vite-plugin-full-reload: "npm:^1.1.0"
@@ -3402,7 +3402,7 @@ __metadata:
     vite: ^7.0.0
   bin:
     clean-orphaned-assets: bin/clean.js
-  checksum: 10c0/46a2f0a8cef670d9291d611fb94d2cd3d04d4d04dee144c719611a0d4d24ba03e7fe08d82ae71ce0fd5cbe818a493ed3af5c11aabbc7a54bbbea4e2a91b06dc9
+  checksum: 10c0/9e39632a47241741155f542947e2842344f1ce7a3ea3bc63ff2d5f88356c675523e6fcda1dd8a892158068f74c3943842dfc6f7ab92c2482e2eb59e7756dc980
   languageName: node
   linkType: hard
 
