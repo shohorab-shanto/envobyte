@@ -1,5 +1,6 @@
 <?php
 
+use App\Domains\Contact\ManageContact\Api\Controllers\ImportContactController;
 use App\Domains\Settings\ManageUsers\Api\Controllers\UserController;
 use App\Domains\Vault\ManageVault\Api\Controllers\VaultController;
 use Illuminate\Support\Facades\Route;
@@ -22,4 +23,9 @@ Route::middleware('auth:sanctum')->name('api.')->group(function () {
 
     // vaults
     Route::apiResource('vaults', VaultController::class);
+
+    // contact import
+    Route::post('import', [ImportContactController::class, 'store'])->name('import.store');
+    Route::get('import/{id}', [ImportContactController::class, 'show'])->name('import.show');
 });
+

@@ -1,3 +1,135 @@
+# Background Contact Import System (Envobyte Ltd. Technical Assignment)
+
+This repository contains the redesigned **Background Contact Import System** for Monica CRM, implemented as part of the Envobyte Ltd. Technical Assignment on branch `envobyte-assignment`.
+
+---
+
+## 1. Setup Instructions
+
+1. **Clone & Checkout Branch**
+   ```bash
+   git clone https://github.com/monicahq/monica.git
+   cd monica
+   git checkout envobyte-assignment
+   ```
+
+2. **Install Dependencies**
+   ```bash
+   composer install
+   ```
+
+3. **Configure Environment & Generate Key**
+   ```bash
+   cp .env.example .env
+   php artisan key:generate
+   ```
+
+4. **Run Database Migrations**
+   ```bash
+   touch database/database.sqlite database/database-test.sqlite
+   php artisan migrate --force
+   php artisan migrate --database=testing --force
+   ```
+
+5. **Run Application & Queue Worker**
+   ```bash
+   php artisan serve
+   php artisan queue:work
+   ```
+
+---
+
+## 2. Existing-Flow Analysis
+
+### How the Existing Import & Contact Flow Works
+- Contact creation in Monica CRM is domain-driven using `App\Domains\Contact\ManageContact\Services\CreateContact`, extending `App\Services\BaseService`.
+- Prior import flows processed contacts directly within HTTP requests, causing web server timeouts, memory spikes, and total request failure whenever an unhandled row error occurred.
+
+### Reused & Modified Components
+- **Reused `CreateContact` Service**: Validates account scoping, permissions, and creates `Contact` records alongside `ContactFeedItem` feed events.
+- **Reused `ApiController` & Sanctum Middleware**: Extended `ApiController` for API endpoints (`POST /api/import`, `GET /api/import/{id}`), enforcing `auth:sanctum` authentication and account isolation.
+- **Added `ImportJob` & `ImportError` Models**: Schema and Eloquent models for tracking background job status, chunk metrics, and per-row isolated validation errors.
+- **Added `ProcessContactImportJob`**: Queued job for stream parsing, transactional chunking, and retry safety.
+
+### Important Assumptions
+1. CSV files contain a header row. Headers are case-insensitive and snake_case normalized (`first_name`, `last_name`, `email`, `nickname`, `phone`, etc.).
+2. At least one identifying name field (`first_name`, `last_name`, `nickname`, or `name`) is required per CSV row.
+3. If no `vault_id` is specified during import initiation, the import defaults to the authenticated user's primary/default vault.
+
+---
+
+## 3. Implementation Approach
+
+### Endpoints
+- **`POST /api/import`**: Validates uploaded CSV file, stores file securely in non-public storage (`storage/app/imports`), creates an `import_jobs` record with status `pending`, dispatches `ProcessContactImportJob`, and immediately returns HTTP 201 Created.
+- **`GET /api/import/{id}`**: Enforces authentication & account scoping. Returns real-time status (`pending`, `processing`, `completed`, `failed`), progress percentage (`progress_pct`), row counts (`total_rows`, `processed_rows`, `failed_rows`), and timestamps (`started_at`, `completed_at`).
+
+### Memory-Efficient Background Processing
+- Utilizes `fgetcsv` stream parsing inside `ProcessContactImportJob` to stream rows line-by-line without loading large files entirely into RAM.
+- Rows are processed in configurable chunks of 50.
+
+### Per-Row Error Isolation
+- Each row is validated independently.
+- If a row fails validation or encounters an exception during contact creation:
+  - An error log is recorded in `import_errors` (`import_job_id`, `row_number`, `errors`, `row_data`).
+  - `$importJob->failed_rows` is incremented.
+  - The job continues processing subsequent rows without aborting the entire file.
+- If all rows fail (0 contacts imported), overall status becomes `failed`. If at least 1 contact succeeds, overall status completes as `completed`.
+
+---
+
+## 4. Basic Retry Safety
+
+### Job Failure & Crash Handling
+- If a queued job crashes mid-processing (e.g. timeout or worker restart), Laravel retries the job.
+- Each 50-row chunk executes inside an explicit database transaction (`DB::transaction()`).
+- If a crash occurs midway through a chunk, the current transaction rolls back cleanly, leaving `$importJob->processed_rows` updated only up to the last committed chunk.
+
+### Idempotency Strategy
+- Upon retry, `ProcessContactImportJob` reads `$importJob->processed_rows` from the database.
+- The stream parser skips the first `$importJob->processed_rows` lines, picking up exactly from where the last committed chunk finished.
+- Successfully committed contacts from prior attempts are never re-processed or duplicated.
+
+### Limitations in Current Approach
+- If a row passes validation and contact creation succeeds but the process crashes before the chunk transaction finishes, that uncommitted chunk rolls back and is re-attempted cleanly on retry.
+- Standard unique constraints on contacts (e.g. distant UUIDs) prevent duplicate DB entries if external identifiers are provided.
+
+---
+
+## 5. Answers to Technical Questions
+
+1. **How would you detect that an import has remained in `processing` for an unusually long time?**
+   - Implement a scheduled monitoring command (e.g. `php artisan import:monitor-stuck`) running periodically (e.g., every 5-10 minutes). It queries `import_jobs` where `status = 'processing'` and `updated_at < NOW() - INTERVAL 15 MINUTE`. If detected, trigger an alert via Sentry/Slack and mark the job as `failed` with a timeout message.
+
+2. **How would you allow a user to cancel a running import?**
+   - Provide a `POST /api/import/{id}/cancel` endpoint that sets `import_jobs.status` to `cancelled`. Inside `ProcessContactImportJob`, call `$importJob->refresh()` before processing each 50-row chunk. If the status is `cancelled`, close the file stream, log cancellation, and exit gracefully.
+
+3. **How would you handle two uploads of the same file?**
+   - Calculate a SHA-256 hash (`hash_file('sha256', $filePath)`) upon file upload and store `file_hash` in `import_jobs`. If a user uploads a file with a hash matching an active or recent `import_job` for that user/account, return the existing job ID or prompt the user to confirm duplicate processing.
+
+4. **What metrics would you monitor for this import system?**
+   - **Queue Health**: Job execution time, queue latency, and job failure rate.
+   - **Import Volume & Success**: Ratio of `completed` vs. `failed` jobs per hour.
+   - **Data Quality**: Global ratio of `failed_rows` to `total_rows` across all imports to catch parsing regressions.
+   - **Worker Performance**: Peak memory utilization and CPU load during chunked streaming.
+
+---
+
+## 6. Test Instructions
+
+Run all background import automated tests using:
+```bash
+php -d memory_limit=1G ./vendor/bin/phpunit tests/Feature/Api/ImportContactControllerTest.php tests/Unit/Jobs/ProcessContactImportJobTest.php
+```
+
+Or using `php artisan test`:
+```bash
+php -d memory_limit=512M artisan test --filter=ImportContactControllerTest
+php -d memory_limit=512M artisan test --filter=ProcessContactImportJobTest
+```
+
+---
+
 <p align="center">
 
 ![Monica’s Logo](https://user-images.githubusercontent.com/61099/242266547-63d98bd9-35f3-4dfe-92f4-a4a8dd75aa5c.png)
@@ -14,171 +146,4 @@
 
 </div>
 
-<p align="center">
-  <a href="https://docs.monicahq.com">Docs</a>
-  -
-  <a href="https://github.com/monicahq/monica/issues/new?assignees=&amp;labels=bug&amp;template=bug_report.md">Bug report</a>
-</p>
-
 ## Monica is an open source personal relationship management system, that lets you document your life.
-
-> [!WARNING]
-> This branch is in development. It’s our beta version.
->
-> If you want to browse the stable and current version, see the [4.x branch](https://github.com/monicahq/monica/tree/4.x).
-
-## Table of contents
-
-- [Introduction](#introduction)
-  - [Features](#features)
-  - [Who is it for?](#who-is-it-for)
-  - [What Monica isn’t](#what-monica-isnt)
-- [Contribute](#contribute)
-  - [Contribute as a community](#contribute-as-a-community)
-  - [Contribute as a developer](#contribute-as-a-developer)
-- [Principles, vision, goals and strategy](#principles-vision-goals-and-strategy)
-  - [Principles](#principles)
-  - [Vision](#vision)
-  - [Goals](#goals)
-  - [Why Open Source?](#why-open-source)
-  - [Patreon](#patreon)
-- [Contact](#contact)
-- [Team](#team)
-- [Thank you, open source](#thank-you-open-source)
-- [License](#license)
-
-## Introduction
-
-Monica is an open-source web application that enables you to document your life, organize, and log your interactions with your family and friends. We call it a PRM, or Personal Relationship Management. Imagine a CRM—a commonly used tool by sales teams in the corporate world—for your friends and family.
-
-### Features
-
-- Add and manage contacts
-- Define relationships between contacts
-- Reminders
-- Automatic reminders for birthdays
-- Ability to add notes to a contact
-- Ability to record how you met someone
-- Management of activities with a contact
-- Management of tasks
-- Management of addresses and all the different ways to contact someone
-- Management of contact field types
-- Management of a contact’s pets
-- Top of the art diary to keep track of what’s happening in your life
-- Ability to record how your day went
-- Upload documents and photos
-- Ability to define custom genders
-- Ability to define custom activity types
-- Ability to favorite contacts
-- Multiple vaults and users
-- Labels to organize contacts
-- Ability to define what section should appear on the contact sheet
-- Multiple currencies
-- Translated in 27 languages
-
-### Who is it for?
-
-This project is for people who want to document their lives and those who have difficulty remembering details about the lives of people they care about.
-
-We’ve also had a lot of positive reviews from people with Asperger syndrome, Alzheimer’s disease, and introverts who use our app every day.
-
-### What Monica isn’t
-
-- Monica is not a social network and **it never will be**. It’s not meant to be social. It’s designed to be the opposite: it’s for your eyes only.
-- Monica is not a smart assistant. It won’t guess what you want to do. It’s actually pretty dumb: it will only send you emails for the things you asked to be reminded of.
-- Monica does not have built-in AI with integrations like ChatGPT.
-- Monica is not a tool that will scan your data and do nasty things with it. It’s your data, your server, do whatever you want with it. You’re in control of your data.
-
-## Contribute
-
-Do you want to lend a hand? That’s great! We accept contributions from everyone, regardless of form.
-
-Here are some of the things you can do to help.
-
-### Contribute as a community
-
-- Unlike Fight Club, the best way to help is **to actually talk about Monica** as much as you can in blog posts and articles, or on social media.
-- You can answer questions in [the issue tracker](https://github.com/monicahq/monica/issues) to help other community members.
-- You can financially support Monica’s development [on Patreon](https://www.patreon.com/monicahq) or by subscribing to [a paid account](https://monicahq.com/pricing).
-
-### Contribute as a developer
-
-- Read our [Contribution Guide](https://docs.monicahq.com/developers/contribution-guide).
-- Install [the developer version locally](https://docs.monicahq.com/developers/setup-local-development) so you can start contributing.
-- Look for [issues labelled ‘Bugs’](https://github.com/monicahq/monica/issues?q=is%3Aopen+is%3Aissue+label%3Abug) if you are looking to have an immediate impact on Monica.
-- Look for [issues labelled ‘Help Wanted’](https://github.com/monicahq/monica/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22). These are issues that you can solve relatively easily.
-- Look for [issues labelled ’Good First Issue’](https://github.com/monicahq/monica/labels/good%20first%20issue). These issues are for people who want to contribute, but try to work on a small feature first.
-- If you are an advanced developer, you can try to tackle [issues labelled ‘Feature Requests’](https://github.com/monicahq/monica/issues?q=is%3Aopen+is%3Aissue+label%3A%22feature+request%22). These are harder to do and will require a lot of back-and-forth with the repository administrator to make sure we are going to the right direction with the product.
-
-## Principles, vision, goals and strategy
-
-We want to use technology in a way that does not harm human relationships, unlike big social networks.
-
-### Principles
-
-Monica has a few principles.
-
-- It should help improve relationships.
-- It should be simple to use, simple to contribute to, simple to understand, extremely simple to maintain.
-- It is not a social network and never will be.
-- It is not and never will be ad-supported.
-- Users are not and never will be tracked.
-- It should be transparent.
-- It should be open-source.
-- It should do one thing (documenting your life) extremely well, and nothing more.
-- It should be well documented.
-
-### Vision
-
-Monica’s vision is to **help people have more meaningful relationships**.
-
-### Goals
-
-We want to provide a platform that is:
-
-- **really easy to use**: we value simplicity over anything else.
-- **open-source**: we believe everyone should be able to contribute to this tool, and see for themselves that nothing nasty is done behind the scenes that would go against the best interests of the users. We also want to leverage the community to build attractive features and do things that would not be possible otherwise.
-- **easy to contribute to**: we want to keep the codebase as simple as possible. This has two big advantages: anyone can contribute, and it’s easily maintainable on the long run.
-- **available everywhere**: Monica should be able to run on any desktop OS or mobile phone easily. This will be made possible by making sure the tool is easily installable by anyone who wants to either contribute or host the platform themselves.
-
-### Why Open Source?
-
-Why is Monica open source? Is it risky? Could someone steal my code and use it to start a for-profit business that could hurt my own? Why reveal our strategy to the world? We’ve already received these kinds of questions in our emails.
-
-The answer is simple: yes, you can fork Monica and create a competing project, make money from it (even if the license is not ideal for that) and we won’t be aware. But that’s okay, we don’t mind.
-
-We wanted to open source Monica for several reasons:
-
-- **We believe that this tool can really change people’s lives.**
-  We aim to make money from this project, but also want everyone to benefit. Open sourcing it will help Monica become much bigger than we imagine. We believe the software should follow our vision, but we must be humble enough to recognize that ideas come from everywhere and people may have better ideas than us.
-- **You can’t make something great alone.**
-  While Monica could become a company and hire a bunch of super smart people to work on it, you can’t beat the manpower of an entire community. Open sourcing the product means bugs will be fixed faster, features will be developed faster, and more importantly, developers will be able to contribute to a tool that positively changes their own lives and the lives of other people.
-- **Doing things in a transparent way leads to formidable things.**
-  People respect the project more when they can see how it’s being worked on. You can’t hide nasty things in the code. You can’t do things behind the backs of your users. Doing everything in the open is a major driving force that motivates you to keep doing what’s right.
-- **Once you’ve created a community of passionate developers around your project, you’ve won.**
-  Developers are powerful influencers: they create apps, discuss your product on forums, and share it with their networks. Nurture your relationship with developers – users will follow.
-
-### Patreon
-
-You can support the development of Monica [on Patreon](https://www.patreon.com/monicahq). Thanks for your help.
-
-## Contact
-
-## Team
-
-Our team is made of two core members:
-
-- [Regis (djaiss)](https://github.com/djaiss)
-- [Alexis Saettler (asbiin)](https://github.com/asbiin)
-
-We are also fortunate to have an amazing [community of developers](https://github.com/monicahq/monica/graphs/contributors) who help us greatly.
-
-## Thank you, open source
-
-Monica makes use of numerous open-source projects and we are deeply grateful. We hope that by offering Monica as a free, open-source project, we can help others in the same way these programs have helped us.
-
-## License
-
-Copyright © 2016–2023
-
-Licensed under [the AGPL License](/LICENSE.md).
